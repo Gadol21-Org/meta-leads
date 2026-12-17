@@ -523,6 +523,14 @@ impl Graph {
             .name
     }
 
+    pub async fn fetch_page_name(&self, page_id: &str) -> Option<String> {
+        self.get::<GraphForm>(page_id, &[("fields", "id,name")])
+            .await
+            .ok()?
+            .name
+            .filter(|s| !s.trim().is_empty())
+    }
+
     /// Pages of a paginated list, following `paging.next` (which already carries the token), up to
     /// `limit` items. The flag says whether the list was read to its end, which matters because
     /// a lead missing from a truncated list proves nothing.

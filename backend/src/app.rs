@@ -1,4 +1,7 @@
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use axum::{
     body::Bytes,
@@ -10,7 +13,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::{
     assets,
@@ -21,7 +24,7 @@ use crate::{
     store::{Lead, LeadSource, Store, Subscription},
 };
 
-/// What happened when the app tried to subscribe itself to the Page's `leadgen` field.
+/// What happened when the app tried to subscribe itself to a Page's `leadgen` field.
 #[derive(Debug, PartialEq, Eq)]
 pub enum SubscribeOutcome {
     /// Nothing to do: no Page id or no page token is configured.
@@ -30,16 +33,33 @@ pub enum SubscribeOutcome {
     Failed(String),
 }
 
+struct PageRuntime {
+    id: String,
+    /// Display name from config, or fetched from Meta at startup; falls back to `id`.
+    name: RwLock<Option<String>>,
+    graph: Graph,
+}
+
+impl PageRuntime {
+    async fn display_name(&self) -> String {
+        self.name
+            .read()
+            .await
+            .clone()
+            .unwrap_or_else(|| self.id.clone())
+    }
+}
+
 pub struct AppState {
     pub config: Config,
     pub store: Store,
-    pub graph: Graph,
+    pages: Vec<PageRuntime>,
     pub pusher: Pusher,
     /// Lead ids being processed right now, so a Meta retry can't notify twice.
     in_flight: Mutex<HashSet<String>>,
-    /// When the last successful sync finished and what it found. Holding this lock for the whole
+    /// Per-page timestamp and report of the last successful sync. Holding this lock for the whole
     /// sync serialises syncs from several devices; see `SYNC_MIN_INTERVAL`.
-    last_sync: Mutex<Option<(std::time::Instant, reconcile::Report)>>,
+    last_sync: Mutex<HashMap<String, (std::time::Instant, reconcile::Report)>>,
 }
 
 /// A sync asked for within this long of the previous one gets that one's result instead of
@@ -51,7 +71,15 @@ impl AppState {
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(20))
             .build()?;
-        let graph = Graph::new(&config.graph_base, &config.page_access_token, http.clone());
+        let pages = config
+            .pages
+            .iter()
+            .map(|p| PageRuntime {
+                id: p.id.clone(),
+                name: RwLock::new(p.name.clone()),
+                graph: Graph::new(&config.graph_base, &p.access_token, http.clone()),
+            })
+            .collect();
         let pusher = Pusher::new(
             &config.vapid_public_key,
             &config.vapid_private_key,
@@ -61,43 +89,95 @@ impl AppState {
         Ok(Arc::new(AppState {
             config,
             store,
-            graph,
+            pages,
             pusher,
             in_flight: Mutex::new(HashSet::new()),
-            last_sync: Mutex::new(None),
+            last_sync: Mutex::new(HashMap::new()),
         }))
     }
 
-    /// Subscribes the app to the Page's `leadgen` field, so the Page never has to be subscribed by
-    /// hand. Meta treats a repeat subscription as a no-op, so this is safe on every start. The
-    /// result is logged and returned, never fatal.
-    pub async fn subscribe_page(&self) -> SubscribeOutcome {
-        let page_id = &self.config.page_id;
-        if page_id.is_empty() || !self.graph.configured() {
-            tracing::info!("not subscribing to leadgen: META_PAGE_ID and META_PAGE_ACCESS_TOKEN are both needed");
-            return SubscribeOutcome::Skipped;
-        }
-        match self.graph.subscribe_leadgen(page_id).await {
-            Ok(()) => {
-                tracing::info!("Page {page_id}: subscribed to leadgen webhooks");
-                SubscribeOutcome::Subscribed
+    fn named_page_count(&self) -> usize {
+        self.pages.iter().filter(|p| !p.id.is_empty()).count()
+    }
+
+    fn first_named_page_id(&self) -> Option<&str> {
+        self.pages
+            .iter()
+            .find(|p| !p.id.is_empty())
+            .map(|p| p.id.as_str())
+    }
+
+    fn any_graph_configured(&self) -> bool {
+        self.pages.iter().any(|p| p.graph.configured())
+    }
+
+    fn page_for_id(&self, page_id: &str) -> Option<&PageRuntime> {
+        if !page_id.is_empty() {
+            if let Some(p) = self.pages.iter().find(|p| p.id == page_id) {
+                return Some(p);
             }
-            Err(e) => {
-                tracing::warn!(
-                    "Page {page_id}: could not subscribe to leadgen webhooks ({e}); subscribe it by hand or give the token pages_manage_metadata"
+        }
+        // Legacy setup: a single token configured without META_PAGE_ID applies to any page.
+        if self.named_page_count() == 0 {
+            return self.pages.first();
+        }
+        None
+    }
+
+    /// Subscribes the app to every configured Page's `leadgen` field and fetches any missing
+    /// Page display names from Meta. Idempotent and safe on every start; never fatal.
+    pub async fn subscribe_pages(&self) -> Vec<(String, SubscribeOutcome)> {
+        if self.pages.is_empty() {
+            tracing::info!(
+                "not subscribing to leadgen: META_PAGE_ID and META_PAGE_ACCESS_TOKEN are both needed"
+            );
+            return Vec::new();
+        }
+        let mut outcomes = Vec::with_capacity(self.pages.len());
+        for page in &self.pages {
+            if page.id.is_empty() || !page.graph.configured() {
+                tracing::info!(
+                    "not subscribing to leadgen: META_PAGE_ID and META_PAGE_ACCESS_TOKEN are both needed"
                 );
-                SubscribeOutcome::Failed(e.to_string())
+                outcomes.push((page.id.clone(), SubscribeOutcome::Skipped));
+                continue;
             }
+            let outcome = match page.graph.subscribe_leadgen(&page.id).await {
+                Ok(()) => {
+                    tracing::info!("Page {}: subscribed to leadgen webhooks", page.id);
+                    SubscribeOutcome::Subscribed
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "Page {}: could not subscribe to leadgen webhooks ({e}); subscribe it by hand or give the token pages_manage_metadata",
+                        page.id
+                    );
+                    SubscribeOutcome::Failed(e.to_string())
+                }
+            };
+            if page.name.read().await.is_none() {
+                if let Some(fetched) = page.graph.fetch_page_name(&page.id).await {
+                    tracing::info!("Page {}: resolved display name \"{fetched}\"", page.id);
+                    *page.name.write().await = Some(fetched);
+                }
+            }
+            outcomes.push((page.id.clone(), outcome));
         }
+        outcomes
     }
 
     /// The lead as Meta describes it now, merged with what we already know
     /// locally (form name, how and when it first arrived).
-    async fn fetch_lead(&self, ev: &LeadgenEvent, source: LeadSource) -> anyhow::Result<Lead> {
-        if !self.graph.configured() {
+    async fn fetch_lead(
+        &self,
+        graph: Option<&Graph>,
+        ev: &LeadgenEvent,
+        source: LeadSource,
+    ) -> anyhow::Result<Lead> {
+        let Some(graph) = graph.filter(|g| g.configured()) else {
             anyhow::bail!("META_PAGE_ACCESS_TOKEN לא הוגדר, ולכן זמינים רק הנתונים מה-webhook.");
-        }
-        let graph_lead = self.graph.fetch_lead(&ev.leadgen_id).await?;
+        };
+        let graph_lead = graph.fetch_lead(&ev.leadgen_id).await?;
         let mut lead = graph_lead.into_lead(source, ev.created_time.unwrap_or_else(Utc::now));
         lead.form_id = lead.form_id.or_else(|| ev.form_id.clone());
         Ok(lead)
@@ -105,8 +185,9 @@ impl AppState {
 
     /// Fetches a lead from Meta and stores it. Returns (lead, is_new).
     async fn ingest(&self, ev: &LeadgenEvent, source: LeadSource) -> anyhow::Result<(Lead, bool)> {
+        let graph = self.page_for_id(&ev.page_id).map(|p| &p.graph);
         let existing = self.store.get_lead(&ev.leadgen_id).await;
-        let mut lead = match self.fetch_lead(ev, source).await {
+        let mut lead = match self.fetch_lead(graph, ev, source).await {
             Ok(lead) => lead,
             Err(e) => {
                 tracing::error!("could not fetch lead {}: {e}", ev.leadgen_id);
@@ -129,12 +210,20 @@ impl AppState {
         let old = self.store.get_lead(&ev.leadgen_id).await;
         lead.page_id = Some(ev.page_id.clone())
             .filter(|s| !s.is_empty())
-            .or_else(|| Some(self.config.page_id.clone()).filter(|s| !s.is_empty()));
+            .or_else(|| {
+                if self.named_page_count() == 1 {
+                    self.first_named_page_id().map(str::to_string)
+                } else {
+                    None
+                }
+            });
         lead.form_name = old.as_ref().and_then(|l| l.form_name.clone());
-        if let (None, Some(form_id)) = (&lead.form_name, &lead.form_id) {
-            if self.graph.configured() {
-                lead.form_name = self.graph.fetch_form_name(form_id).await;
-            }
+        if let (None, Some(form_id), Some(g)) = (
+            &lead.form_name,
+            &lead.form_id,
+            graph.filter(|g| g.configured()),
+        ) {
+            lead.form_name = g.fetch_form_name(form_id).await;
         }
         if let Some(old) = &old {
             lead.source = old.source;
@@ -144,13 +233,27 @@ impl AppState {
         Ok((lead, old.is_none()))
     }
 
+    async fn notification_title(&self, lead: &Lead) -> String {
+        if self.named_page_count() > 1 {
+            if let Some(page) = lead
+                .page_id
+                .as_deref()
+                .and_then(|pid| self.pages.iter().find(|p| p.id == pid))
+            {
+                let page_name = page.display_name().await;
+                return format!("ליד חדש · {page_name}: {}", lead.title);
+            }
+        }
+        format!("ליד חדש: {}", lead.title)
+    }
+
     async fn notify_new_lead(&self, lead: &Lead) {
         let subtitle: Vec<&str> = [lead.form_name.as_deref(), lead.campaign_name.as_deref()]
             .into_iter()
             .flatten()
             .collect();
         let payload = Payload {
-            title: format!("ליד חדש: {}", lead.title),
+            title: self.notification_title(lead).await,
             body: if subtitle.is_empty() {
                 "הקישו לצפייה בכל הפרטים".to_string()
             } else {
@@ -182,11 +285,10 @@ impl AppState {
 
     async fn process_event(&self, ev: LeadgenEvent) {
         let id = ev.leadgen_id.clone();
-        if !self.config.page_id.is_empty() && ev.page_id != self.config.page_id {
+        if self.named_page_count() > 0 && self.pages.iter().all(|p| p.id != ev.page_id) {
             tracing::warn!(
-                "lead {id} ignored: it is for Page {} but META_PAGE_ID is {}",
-                ev.page_id,
-                self.config.page_id
+                "lead {id} ignored: it is for Page {} which is not configured",
+                ev.page_id
             );
             return;
         }
@@ -246,11 +348,18 @@ fn server_error(e: anyhow::Error) -> Response {
 }
 
 #[derive(Serialize)]
+struct PageInfo {
+    id: String,
+    name: String,
+}
+
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ConfigResponse {
     vapid_public_key: Option<String>,
     push_enabled: bool,
     meta_configured: bool,
+    pages: Vec<PageInfo>,
 }
 
 #[derive(Serialize)]
@@ -258,6 +367,8 @@ struct LeadSummary {
     id: String,
     title: String,
     created_time: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page_id: Option<String>,
     form_name: Option<String>,
     campaign_name: Option<String>,
     platform: Option<String>,
@@ -370,10 +481,18 @@ async fn webhook_receive(
 // ---------- app API (read-only) ----------
 
 async fn api_config(State(st): State<Arc<AppState>>) -> Json<ConfigResponse> {
+    let mut pages = Vec::new();
+    for page in st.pages.iter().filter(|p| !p.id.is_empty()) {
+        pages.push(PageInfo {
+            id: page.id.clone(),
+            name: page.display_name().await,
+        });
+    }
     Json(ConfigResponse {
         vapid_public_key: Some(st.pusher.public_key.clone()).filter(|k| !k.is_empty()),
         push_enabled: st.pusher.enabled(),
-        meta_configured: st.graph.configured(),
+        meta_configured: st.any_graph_configured(),
+        pages,
     })
 }
 
@@ -438,6 +557,7 @@ async fn list_leads(State(st): State<Arc<AppState>>) -> Json<LeadsResponse> {
             id: l.id,
             title: l.title,
             created_time: l.created_time,
+            page_id: l.page_id,
             form_name: l.form_name,
             campaign_name: l.campaign_name,
             platform: l.platform,
@@ -461,7 +581,11 @@ async fn get_lead(
     let Some(mut lead) = st.store.get_lead(&id).await else {
         return fail(StatusCode::NOT_FOUND, "lead not found");
     };
-    if q.refresh.as_deref() == Some("1") && st.graph.configured() {
+    if q.refresh.as_deref() == Some("1")
+        && st
+            .page_for_id(lead.page_id.as_deref().unwrap_or(""))
+            .is_some_and(|p| p.graph.configured())
+    {
         let ev = LeadgenEvent {
             leadgen_id: lead.id.clone(),
             page_id: lead.page_id.clone().unwrap_or_default(),
@@ -476,36 +600,98 @@ async fn get_lead(
     Json(LeadResponse { lead }).into_response()
 }
 
-/// Sync with Meta: reads the leads of all of the page's forms and reconciles the cache (no
-/// notifications). Nothing is written to Meta.
-async fn sync(State(st): State<Arc<AppState>>) -> Response {
-    if !st.graph.configured() || st.config.page_id.is_empty() {
+#[derive(Deserialize)]
+struct SyncQuery {
+    page_id: Option<String>,
+}
+
+/// Sync with Meta: reads the leads of the requested Page's forms (or every configured Page when
+/// `page_id` is omitted or `"all"`) and reconciles the cache (no notifications). Nothing is
+/// written to Meta.
+async fn sync(State(st): State<Arc<AppState>>, Query(q): Query<SyncQuery>) -> Response {
+    let requested = q
+        .page_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all");
+    let first_named = st.first_named_page_id().map(str::to_string);
+    let targets: Vec<&PageRuntime> = match requested {
+        Some(pid) => match st
+            .pages
+            .iter()
+            .find(|p| p.id == pid && p.graph.configured())
+        {
+            Some(page) => vec![page],
+            None => {
+                return fail(
+                    StatusCode::BAD_REQUEST,
+                    format!("Page {pid} is not configured."),
+                );
+            }
+        },
+        None => st
+            .pages
+            .iter()
+            .filter(|p| !p.id.is_empty() && p.graph.configured())
+            .collect(),
+    };
+    if targets.is_empty() {
         return fail(
             StatusCode::BAD_REQUEST,
             "Set META_PAGE_ID and META_PAGE_ACCESS_TOKEN first.",
         );
     }
+
     let mut last = st.last_sync.lock().await;
-    if let Some((at, report)) = last.as_ref() {
-        if at.elapsed() < SYNC_MIN_INTERVAL {
-            tracing::info!("sync: answered from the sync {:?} ago", at.elapsed());
-            return Json(report.clone()).into_response();
+    let mut total = reconcile::Report::default();
+    let multi = targets.len() > 1;
+    for page in targets {
+        if let Some((at, report)) = last.get(&page.id) {
+            if at.elapsed() < SYNC_MIN_INTERVAL {
+                tracing::info!(
+                    "sync (Page {}): answered from the sync {:?} ago",
+                    page.id,
+                    at.elapsed()
+                );
+                total.merge(report);
+                continue;
+            }
+        }
+        let started = std::time::Instant::now();
+        tracing::info!("import: reading forms and leads for Page {}", page.id);
+        let include_unassigned = first_named.as_deref() == Some(page.id.as_str());
+        match reconcile::import(
+            &page.graph,
+            &st.store,
+            &page.id,
+            include_unassigned,
+            Utc::now(),
+        )
+        .await
+        {
+            Ok(report) => {
+                tracing::info!(
+                    "import (Page {}): {report:?} in {:?}",
+                    page.id,
+                    started.elapsed()
+                );
+                total.merge(&report);
+                last.insert(page.id.clone(), (std::time::Instant::now(), report));
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "import (Page {}) failed after {:?}: {e}",
+                    page.id,
+                    started.elapsed()
+                );
+                let msg = if multi {
+                    format!("{}: {e}", page.display_name().await)
+                } else {
+                    e.to_string()
+                };
+                return fail(StatusCode::BAD_GATEWAY, msg);
+            }
         }
     }
-    let started = std::time::Instant::now();
-    tracing::info!(
-        "import: reading forms and leads for Page {}",
-        st.config.page_id
-    );
-    match reconcile::import(&st.graph, &st.store, &st.config.page_id, Utc::now()).await {
-        Ok(report) => {
-            tracing::info!("import: {report:?} in {:?}", started.elapsed());
-            *last = Some((std::time::Instant::now(), report.clone()));
-            Json(report).into_response()
-        }
-        Err(e) => {
-            tracing::warn!("import failed after {:?}: {e}", started.elapsed());
-            fail(StatusCode::BAD_GATEWAY, e.to_string())
-        }
-    }
+    Json(total).into_response()
 }

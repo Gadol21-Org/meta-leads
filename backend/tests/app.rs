@@ -15,7 +15,7 @@ use axum::{
 use hmac::{Hmac, Mac};
 use meta_leads_backend::{
     app::{router, AppState, SubscribeOutcome},
-    config::Config,
+    config::{Config, PageConfig},
     push::{generate_vapid, Payload, Pusher},
     store::{Store, Subscription},
 };
@@ -114,7 +114,11 @@ async fn harness_with(
     config.graph_base = format!("{graph_root}/v1");
     config.app_secret = SECRET.into();
     config.verify_token = "verify-me".into();
-    config.page_access_token = "token".into();
+    config.pages = vec![PageConfig {
+        id: String::new(),
+        name: None,
+        access_token: "token".into(),
+    }];
     config.data_file = String::new();
     if let Some((public, private)) = vapid {
         config.vapid_public_key = public;
@@ -577,8 +581,18 @@ async fn the_page_is_subscribed_to_leadgen_at_startup_and_failures_are_not_fatal
     let calls = Arc::new(Mutex::new(Vec::new()));
     let graph = fake_graph(calls.clone()).await;
 
-    let h = harness_with(&graph, None, |c| c.page_id = "5".into()).await;
-    assert_eq!(h.state.subscribe_page().await, SubscribeOutcome::Subscribed);
+    let h = harness_with(&graph, None, |c| {
+        c.pages = vec![PageConfig {
+            id: "5".into(),
+            name: None,
+            access_token: "token".into(),
+        }];
+    })
+    .await;
+    assert_eq!(
+        h.state.subscribe_pages().await,
+        vec![("5".into(), SubscribeOutcome::Subscribed)]
+    );
     assert!(calls
         .lock()
         .unwrap()
@@ -586,18 +600,26 @@ async fn the_page_is_subscribed_to_leadgen_at_startup_and_failures_are_not_fatal
 
     // Meta refuses the token: reported, not a panic.
     let h = harness_with(&graph, None, |c| {
-        c.page_id = "5".into();
-        c.page_access_token = "expired".into();
+        c.pages = vec![PageConfig {
+            id: "5".into(),
+            name: None,
+            access_token: "expired".into(),
+        }];
     })
     .await;
-    match h.state.subscribe_page().await {
+    let outcomes = h.state.subscribe_pages().await;
+    assert_eq!(outcomes.len(), 1);
+    match &outcomes[0].1 {
         SubscribeOutcome::Failed(msg) => assert!(msg.contains("bad token")),
         other => panic!("expected a failure, got {other:?}"),
     }
 
     // Without a Page id there is nothing to subscribe.
     let h = harness(&graph, None).await;
-    assert_eq!(h.state.subscribe_page().await, SubscribeOutcome::Skipped);
+    assert_eq!(
+        h.state.subscribe_pages().await,
+        vec![(String::new(), SubscribeOutcome::Skipped)]
+    );
 }
 
 // ---------- import and reconciliation ----------
@@ -692,7 +714,14 @@ async fn run_import(h: &Harness) -> (StatusCode, Value) {
 
 async fn import_harness(meta: Arc<Mutex<FakeMeta>>) -> Harness {
     let graph = fake_meta(meta).await;
-    harness_with(&graph, None, |c| c.page_id = "5".into()).await
+    harness_with(&graph, None, |c| {
+        c.pages = vec![PageConfig {
+            id: "5".into(),
+            name: None,
+            access_token: "token".into(),
+        }];
+    })
+    .await
 }
 
 #[tokio::test]
@@ -880,4 +909,272 @@ async fn a_long_run_of_orphans_is_not_removed() {
     let (_, body) = run_import(&h).await;
     assert_eq!(body["removed"], 0);
     assert!(h.state.store.get_lead("O0").await.is_some());
+}
+
+// ---------- multi-page support ----------
+
+fn webhook_body_for_page(page_id: &str, lead_id: &str, form_id: &str) -> String {
+    json!({"object": "page", "entry": [{"id": page_id, "changes": [{"field": "leadgen",
+        "value": {"leadgen_id": lead_id, "page_id": page_id, "form_id": form_id, "created_time": 1793606400}}]}]})
+    .to_string()
+}
+
+#[tokio::test]
+async fn multi_page_subscribes_routes_tokens_notifies_and_isolates_sync() {
+    let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let graph_app = {
+        async fn subscribe(
+            State(calls): State<Arc<Mutex<Vec<String>>>>,
+            Path((_v, id)): Path<(String, String)>,
+            Query(q): Query<HashMap<String, String>>,
+        ) -> (StatusCode, Json<Value>) {
+            let token = q.get("access_token").cloned().unwrap_or_default();
+            calls.lock().unwrap().push(format!("SUB {id}@{token}"));
+            let ok = (id == "P1" && token == "tok1") || (id == "P2" && token == "tok2");
+            if ok {
+                (StatusCode::OK, Json(json!({"success": true})))
+            } else {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": {"message": "wrong token"}})),
+                )
+            }
+        }
+        async fn forms(
+            State(calls): State<Arc<Mutex<Vec<String>>>>,
+            Path((_v, id)): Path<(String, String)>,
+            Query(q): Query<HashMap<String, String>>,
+        ) -> (StatusCode, Json<Value>) {
+            let token = q.get("access_token").cloned().unwrap_or_default();
+            calls.lock().unwrap().push(format!("FORMS {id}@{token}"));
+            match (id.as_str(), token.as_str()) {
+                ("P1", "tok1") => (
+                    StatusCode::OK,
+                    Json(json!({"data": [{"id": "F1", "name": "Form 1"}]})),
+                ),
+                ("P2", "tok2") => (
+                    StatusCode::OK,
+                    Json(json!({"data": [{"id": "F2", "name": "Form 2"}]})),
+                ),
+                _ => (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error": {"message": "wrong page token"}})),
+                ),
+            }
+        }
+        async fn form_leads(
+            Path((_v, form_id)): Path<(String, String)>,
+            Query(q): Query<HashMap<String, String>>,
+        ) -> (StatusCode, Json<Value>) {
+            let token = q.get("access_token").cloned().unwrap_or_default();
+            match (form_id.as_str(), token.as_str()) {
+                ("F1", "tok1") => (
+                    StatusCode::OK,
+                    Json(json!({"data": [
+                        {"id": "S1", "created_time": "2026-11-02T08:00:00+0000", "form_id": "F1",
+                         "field_data": [{"name": "full_name", "values": ["Synced P1"]}]}
+                    ]})),
+                ),
+                ("F2", "tok2") => (
+                    StatusCode::OK,
+                    Json(json!({"data": [
+                        {"id": "S2", "created_time": "2026-11-02T09:00:00+0000", "form_id": "F2",
+                         "field_data": [{"name": "full_name", "values": ["Synced P2"]}]}
+                    ]})),
+                ),
+                _ => (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error": {"message": "wrong form token"}})),
+                ),
+            }
+        }
+        async fn node(
+            State(calls): State<Arc<Mutex<Vec<String>>>>,
+            Path((_v, id)): Path<(String, String)>,
+            Query(q): Query<HashMap<String, String>>,
+        ) -> (StatusCode, Json<Value>) {
+            let token = q.get("access_token").cloned().unwrap_or_default();
+            calls.lock().unwrap().push(format!("GET {id}@{token}"));
+            match (id.as_str(), token.as_str()) {
+                ("P2", "tok2") => (
+                    StatusCode::OK,
+                    Json(json!({"id": "P2", "name": "Fetched Page Two"})),
+                ),
+                ("L1", "tok1") => (
+                    StatusCode::OK,
+                    Json(json!({
+                        "id": "L1", "created_time": "2026-11-02T08:00:00+0000", "form_id": "F1",
+                        "field_data": [{"name": "full_name", "values": ["Alice P1"]}]
+                    })),
+                ),
+                ("L2", "tok2") => (
+                    StatusCode::OK,
+                    Json(json!({
+                        "id": "L2", "created_time": "2026-11-02T08:05:00+0000", "form_id": "F2",
+                        "field_data": [{"name": "full_name", "values": ["Bob P2"]}]
+                    })),
+                ),
+                ("F1", "tok1") => (StatusCode::OK, Json(json!({"id": "F1", "name": "Form 1"}))),
+                ("F2", "tok2") => (StatusCode::OK, Json(json!({"id": "F2", "name": "Form 2"}))),
+                _ => (
+                    StatusCode::BAD_REQUEST,
+                    Json(
+                        json!({"error": {"message": "(#100) does not exist", "code": 100, "error_subcode": 33}}),
+                    ),
+                ),
+            }
+        }
+        Router::new()
+            .route("/:v/:id/subscribed_apps", post(subscribe))
+            .route("/:v/:id/leadgen_forms", get(forms))
+            .route("/:v/:id/leads", get(form_leads))
+            .route("/:v/:id", get(node))
+            .with_state(calls.clone())
+    };
+    let graph_root = format!("http://{}", serve(graph_app).await);
+
+    let push_hits = Arc::new(Mutex::new(Vec::new()));
+    let push_service = fake_push_service(push_hits.clone()).await;
+
+    let h = harness_with(&graph_root, Some(generate_vapid()), |c| {
+        c.pages = vec![
+            PageConfig {
+                id: "P1".into(),
+                name: Some("Clinic".into()),
+                access_token: "tok1".into(),
+            },
+            PageConfig {
+                id: "P2".into(),
+                name: None,
+                access_token: "tok2".into(),
+            },
+        ];
+    })
+    .await;
+
+    h.state
+        .store
+        .add_subscription(subscription(format!("{push_service}/device")))
+        .await
+        .unwrap();
+
+    // 1. Startup subscribes both Pages and resolves P2's display name from Graph API.
+    assert_eq!(
+        h.state.subscribe_pages().await,
+        vec![
+            ("P1".into(), SubscribeOutcome::Subscribed),
+            ("P2".into(), SubscribeOutcome::Subscribed),
+        ]
+    );
+    let cfg = json_of(
+        h.app
+            .clone()
+            .oneshot(Request::get("/api/config").body(Body::empty()).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(cfg["metaConfigured"], true);
+    assert_eq!(
+        cfg["pages"],
+        json!([
+            {"id": "P1", "name": "Clinic"},
+            {"id": "P2", "name": "Fetched Page Two"},
+        ])
+    );
+
+    // 2. Webhooks route to each Page's own token; unknown Page P3 is ignored.
+    for body in [
+        webhook_body_for_page("P1", "L1", "F1"),
+        webhook_body_for_page("P2", "L2", "F2"),
+        webhook_body_for_page("P3", "L3", "F3"),
+    ] {
+        assert_eq!(
+            h.app.clone().oneshot(signed(&body)).await.unwrap().status(),
+            StatusCode::OK
+        );
+    }
+    wait_for_lead(&h.state, "L1").await;
+    wait_for_lead(&h.state, "L2").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    assert!(h.state.store.get_lead("L3").await.is_none());
+    let l1 = h.state.store.get_lead("L1").await.unwrap();
+    let l2 = h.state.store.get_lead("L2").await.unwrap();
+    assert_eq!(
+        (l1.title.as_str(), l1.page_id.as_deref()),
+        ("Alice P1", Some("P1"))
+    );
+    assert_eq!(
+        (l2.title.as_str(), l2.page_id.as_deref()),
+        ("Bob P2", Some("P2"))
+    );
+
+    // Both pages trigger push notifications on the subscribed device.
+    for _ in 0..100 {
+        if push_hits.lock().unwrap().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(push_hits.lock().unwrap().len(), 2);
+
+    // /api/leads includes page_id on each summary.
+    let list = json_of(
+        h.app
+            .clone()
+            .oneshot(Request::get("/api/leads").body(Body::empty()).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await;
+    let by_id: HashMap<&str, &str> = list["leads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| (l["id"].as_str().unwrap(), l["page_id"].as_str().unwrap()))
+        .collect();
+    assert_eq!(by_id.get("L1"), Some(&"P1"));
+    assert_eq!(by_id.get("L2"), Some(&"P2"));
+
+    // 3. Syncing P1 only imports S1 and never treats P2's lead L2 as an orphan or deletion.
+    let sync_p1 = h
+        .app
+        .clone()
+        .oneshot(
+            Request::post("/api/sync?page_id=P1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sync_p1.status(), StatusCode::OK);
+    let body_p1 = json_of(sync_p1).await;
+    assert_eq!(body_p1["added"], 1);
+    assert_eq!(body_p1["removed"], 0);
+    assert!(h.state.store.get_lead("S1").await.is_some());
+    assert!(h.state.store.get_lead("S2").await.is_none());
+    assert!(h.state.store.get_lead("L2").await.is_some());
+
+    // 4. Syncing all pages uses P1's cache and syncs P2 now.
+    let sync_all = h
+        .app
+        .clone()
+        .oneshot(Request::post("/api/sync").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(sync_all.status(), StatusCode::OK);
+    let body_all = json_of(sync_all).await;
+    assert_eq!(body_all["added"], 2); // 1 from cached P1 + 1 from fresh P2
+    assert!(h.state.store.get_lead("S2").await.is_some());
+    assert_eq!(
+        h.state
+            .store
+            .get_lead("S2")
+            .await
+            .unwrap()
+            .page_id
+            .as_deref(),
+        Some("P2")
+    );
 }

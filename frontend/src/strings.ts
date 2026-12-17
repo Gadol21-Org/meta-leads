@@ -11,7 +11,13 @@ export const forms = (n: number): string => plural(n, "טופס אחד", "טפס
 export const t = {
   appName: "Meta Leads",
   shortName: "Leads",
-  nav: { stats: "סטטיסטיקה", menu: "תפריט", backToLeads: "חזרה ללידים" },
+  nav: {
+    stats: "סטטיסטיקה",
+    menu: "תפריט",
+    backToLeads: "חזרה ללידים",
+    allPages: "הכול",
+    pages: "עמודי פייסבוק",
+  },
   notifications: {
     enable: "הפעלת התראות",
     addToHomeScreen: "הוסיפו למסך הבית כדי לקבל התראות",
@@ -21,13 +27,19 @@ export const t = {
     off: "ההתראות כובו במכשיר הזה.",
     notSubscribed: "המכשיר הזה אינו רשום להתראות.",
   },
-  menu: { unsubscribe: "כיבוי התראות במכשיר הזה" },
+  menu: {
+    markSeen: "סימון הכול כנצפה",
+    unsubscribe: "כיבוי התראות במכשיר הזה",
+  },
   list: {
     noToken: "אסימון העמוד של Meta לא הוגדר, ולכן הלידים מוצגים רק עם המזהה שלהם. ראו README.",
     empty: "אין לידים עדיין. לידים חדשים יופיעו כאן וכהתראות.",
+    emptyPage: "אין לידים עדיין בעמוד הזה.",
+    markedSeen: "כל הלידים סומנו כנצפו.",
   },
   lead: {
     adDetails: "פרטי המודעה",
+    page: "עמוד",
     received: "התקבל",
     form: "טופס",
     campaign: "קמפיין",

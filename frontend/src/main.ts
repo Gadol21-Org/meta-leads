@@ -1,13 +1,22 @@
 import "./style.css";
 import * as api from "./api";
 import * as push from "./push";
+import {
+  ALL_TAB,
+  filterLeadsForTab,
+  markLeadsSeen,
+  resolveActiveTab,
+  saveActiveTab,
+  syncSeenWithLeads,
+  unseenCountsByTab,
+} from "./seen";
 import { computeStats, parseRange } from "./stats";
 import { statsView } from "./stats-view";
-import { leadView, listView } from "./views";
+import { leadView, listView, pageTabsView } from "./views";
 import { esc, importSummary } from "./format";
 import { enablePullToRefresh } from "./gestures";
 import { t } from "./strings";
-import { isWorkerMessage, type AppConfig } from "./types";
+import { isWorkerMessage, type AppConfig, type LeadSummary } from "./types";
 
 function $<T extends HTMLElement>(sel: string): T {
   const el = document.querySelector<T>(sel);
@@ -16,8 +25,14 @@ function $<T extends HTMLElement>(sel: string): T {
 }
 const view = $("#view");
 const menu = $("#menu");
+const pageTabs = $("#page-tabs");
+const statsLink = $<HTMLAnchorElement>("#stats-link");
+const markSeenBtn = $<HTMLButtonElement>('[data-action="mark-seen"]');
 const notifyBtn = $<HTMLButtonElement>("#notify-btn");
 let config: AppConfig;
+let cachedLeads: LeadSummary[] = [];
+let seenSet: Set<string> = new Set();
+let activeTab = ALL_TAB;
 
 const errorMessage = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
@@ -63,17 +78,53 @@ document.addEventListener("contextmenu", (e) => {
 });
 window.addEventListener("popstate", () => void route());
 
+function updateChrome(leads: LeadSummary[], basePath: "/" | "/stats" | null, days?: number): void {
+  const pages = config.pages ?? [];
+  const multiPage = pages.length > 1;
+  const counts = unseenCountsByTab(leads, pages, seenSet);
+  if (multiPage && basePath) {
+    pageTabs.innerHTML = pageTabsView(pages, activeTab, counts, basePath, days);
+    pageTabs.hidden = false;
+    document.body.classList.add("has-tabs");
+  } else {
+    pageTabs.innerHTML = "";
+    pageTabs.hidden = true;
+    document.body.classList.remove("has-tabs");
+  }
+  statsLink.href = multiPage ? `/stats?page=${encodeURIComponent(activeTab)}` : "/stats";
+  const currentUnseen = multiPage ? (counts[activeTab] ?? 0) : (counts[ALL_TAB] ?? 0);
+  markSeenBtn.hidden = currentUnseen === 0;
+}
+
 /** Shows the current page. `quiet` (a pull to refresh or a resume) keeps what is on screen
  * while loading and, on failure, keeps it and says so. Resolves to false on failure. */
 async function route(quiet = false): Promise<boolean> {
   menu.hidden = true;
   const leadId = location.pathname.match(/^\/leads\/([^/]+)$/)?.[1];
+  const params = new URLSearchParams(location.search);
+  const pages = config.pages ?? [];
   try {
     if (location.pathname === "/stats") {
-      const days = parseRange(new URLSearchParams(location.search).get("days"));
-      view.innerHTML = statsView(computeStats(await api.listLeads(), days));
-    } else if (leadId) await renderLead(decodeURIComponent(leadId), quiet);
-    else view.innerHTML = listView(await api.listLeads(), config);
+      cachedLeads = await api.listLeads();
+      seenSet = syncSeenWithLeads(cachedLeads);
+      activeTab = resolveActiveTab(params.get("page"), pages);
+      saveActiveTab(activeTab);
+      const days = parseRange(params.get("days"));
+      updateChrome(cachedLeads, "/stats", days);
+      const filtered = filterLeadsForTab(cachedLeads, activeTab, pages);
+      view.innerHTML = statsView(computeStats(filtered, days), pages.length > 1 ? activeTab : undefined);
+    } else if (leadId) {
+      updateChrome(cachedLeads, null);
+      await renderLead(decodeURIComponent(leadId), quiet);
+    } else {
+      cachedLeads = await api.listLeads();
+      seenSet = syncSeenWithLeads(cachedLeads);
+      activeTab = resolveActiveTab(params.get("page"), pages);
+      saveActiveTab(activeTab);
+      updateChrome(cachedLeads, "/");
+      const filtered = filterLeadsForTab(cachedLeads, activeTab, pages);
+      view.innerHTML = listView(filtered, config, { activeTab, seen: seenSet });
+    }
     return true;
   } catch (err) {
     if (quiet) toast(errorMessage(err));
@@ -86,7 +137,9 @@ async function renderLead(id: string, quiet = false): Promise<void> {
   if (!quiet) view.innerHTML = `<p class="empty">${t.state.loading}</p>`;
   try {
     const lead = await api.getLead(id);
-    view.innerHTML = leadView(lead);
+    seenSet = markLeadsSeen([lead.id]);
+    updateChrome(cachedLeads, null);
+    view.innerHTML = leadView(lead, config.pages ?? []);
     document.querySelector("#refresh-btn")?.addEventListener("click", async () => {
       await api.getLead(id, true);
       await renderLead(id);
@@ -130,7 +183,12 @@ menu.addEventListener("click", async (e) => {
   if (!action) return;
   menu.hidden = true;
   try {
-    if (action === "unsubscribe") {
+    if (action === "mark-seen") {
+      const target = filterLeadsForTab(cachedLeads, activeTab, config.pages ?? []);
+      seenSet = markLeadsSeen(target.map((l) => l.id));
+      toast(t.list.markedSeen);
+      await route(true);
+    } else if (action === "unsubscribe") {
       toast((await push.unsubscribe()) ? t.notifications.off : t.notifications.notSubscribed);
       await push.updateNotifyButton(notifyBtn, config);
     }
@@ -144,7 +202,7 @@ menu.addEventListener("click", async (e) => {
 navigator.serviceWorker?.addEventListener("message", (e: MessageEvent<unknown>) => {
   if (!isWorkerMessage(e.data)) return;
   if (e.data.type === "open") navigate(e.data.url);
-  else if (location.pathname === "/") void route();
+  else if (location.pathname === "/" || location.pathname === "/stats") void route(true);
 });
 
 // An installed PWA is usually resumed from the background, not reloaded: look for a new version
@@ -168,7 +226,8 @@ async function pullRefresh(): Promise<boolean> {
   const shown = await route(true);
   if (!config.metaConfigured) return shown;
   try {
-    toast(importSummary(await api.syncLeads()), 6000);
+    const syncTarget = (config.pages ?? []).length > 1 ? activeTab : undefined;
+    toast(importSummary(await api.syncLeads(syncTarget)), 6000);
   } catch (err) {
     toast(t.sync.failed(errorMessage(err)), 6000);
     return false;

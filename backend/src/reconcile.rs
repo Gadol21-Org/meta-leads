@@ -36,6 +36,16 @@ pub struct Report {
     pub unverified: usize,
 }
 
+impl Report {
+    pub fn merge(&mut self, other: &Report) {
+        self.added += other.added;
+        self.refreshed += other.refreshed;
+        self.removed += other.removed;
+        self.skipped_forms += other.skipped_forms;
+        self.unverified += other.unverified;
+    }
+}
+
 /// The date the 80-day rule is measured from. For a lead that came by webhook, `created_time` is
 /// whatever the event said (Meta's dashboard test payload says 2020), so the time it arrived here
 /// is used; for a synced lead Meta's own `created_time` is the reliable one.
@@ -50,16 +60,26 @@ fn recent_enough(lead: &Lead, now: DateTime<Utc>) -> bool {
     age_reference(lead) > now - SAFE_AGE
 }
 
-/// Stored leads of `form_id` that are missing from Meta's list and recent enough that
+fn belongs_to_page(lead: &Lead, page_id: &str, include_unassigned: bool) -> bool {
+    match lead.page_id.as_deref() {
+        Some(p) => p == page_id,
+        None => include_unassigned,
+    }
+}
+
+/// Stored leads of `form_id` on `page_id` that are missing from Meta's list and recent enough that
 /// Meta should still have them: the ones worth asking Meta about individually.
 pub fn deletion_candidates(
     stored: &[Lead],
+    page_id: &str,
+    include_unassigned: bool,
     form_id: &str,
     listed: &HashSet<&str>,
     now: DateTime<Utc>,
 ) -> Vec<String> {
     stored
         .iter()
+        .filter(|l| belongs_to_page(l, page_id, include_unassigned))
         .filter(|l| l.form_id.as_deref() == Some(form_id))
         .filter(|l| !listed.contains(l.id.as_str()))
         .filter(|l| recent_enough(l, now))
@@ -67,17 +87,21 @@ pub fn deletion_candidates(
         .collect()
 }
 
-/// Stored leads whose form is not one of the Page's forms (or that have no form at all), such as
-/// the made-up sample Meta's dashboard sends. No form list can vouch for them, so they are
-/// worth the same individual check. Forms that failed to read still count as the Page's forms.
+/// Stored leads on `page_id` whose form is not one of the Page's forms (or that have no form at
+/// all), such as the made-up sample Meta's dashboard sends. No form list can vouch for them, so
+/// they are worth the same individual check. Forms that failed to read still count as the Page's
+/// forms.
 pub fn orphan_candidates(
     stored: &[Lead],
+    page_id: &str,
+    include_unassigned: bool,
     page_forms: &HashSet<&str>,
     listed: &HashSet<&str>,
     now: DateTime<Utc>,
 ) -> Vec<String> {
     stored
         .iter()
+        .filter(|l| belongs_to_page(l, page_id, include_unassigned))
         .filter(|l| l.form_id.as_deref().is_none_or(|f| !page_forms.contains(f)))
         .filter(|l| !listed.contains(l.id.as_str()))
         .filter(|l| recent_enough(l, now))
@@ -89,6 +113,7 @@ pub async fn import(
     graph: &Graph,
     store: &Store,
     page_id: &str,
+    include_unassigned: bool,
     now: DateTime<Utc>,
 ) -> anyhow::Result<Report> {
     let forms = graph.all_leads(page_id, MAX_PER_FORM).await?;
@@ -122,7 +147,14 @@ pub async fn import(
         }
         let stored = store.list_leads().await;
         let listed: HashSet<&str> = listed.iter().map(String::as_str).collect();
-        let candidates = deletion_candidates(&stored, &form.form_id, &listed, now);
+        let candidates = deletion_candidates(
+            &stored,
+            page_id,
+            include_unassigned,
+            &form.form_id,
+            &listed,
+            now,
+        );
         tracing::info!(
             "import: form {}: {} listed by Meta, {} stored leads to verify",
             form.form_id,
@@ -156,7 +188,14 @@ pub async fn import(
     let stored = store.list_leads().await;
     let page_forms: HashSet<&str> = page_forms.iter().map(String::as_str).collect();
     let listed_all: HashSet<&str> = listed_all.iter().map(String::as_str).collect();
-    let orphans = orphan_candidates(&stored, &page_forms, &listed_all, now);
+    let orphans = orphan_candidates(
+        &stored,
+        page_id,
+        include_unassigned,
+        &page_forms,
+        &listed_all,
+        now,
+    );
     if orphans.len() > MAX_UNLISTED_REMOVALS {
         tracing::warn!(
             "import: {} stored leads belong to no form on the Page; keeping them",
@@ -238,46 +277,63 @@ async fn store_lead(
 mod tests {
     use super::*;
 
-    fn lead(id: &str, form: Option<&str>, age_days: i64, now: DateTime<Utc>) -> Lead {
+    fn lead(
+        id: &str,
+        page: Option<&str>,
+        form: Option<&str>,
+        age_days: i64,
+        now: DateTime<Utc>,
+    ) -> Lead {
         let mut l = Lead::bare(id.into(), now - Duration::days(age_days), LeadSource::Sync);
+        l.page_id = page.map(str::to_string);
         l.form_id = form.map(str::to_string);
         l
     }
 
     #[test]
-    fn only_recent_unlisted_leads_of_the_form_are_candidates() {
+    fn only_recent_unlisted_leads_of_the_form_and_page_are_candidates() {
         let now = Utc::now();
         let stored = vec![
-            lead("listed", Some("f1"), 1, now),
-            lead("gone", Some("f1"), 1, now),
-            lead("old", Some("f1"), 200, now),
-            lead("other-form", Some("f2"), 1, now),
-            lead("no-form", None, 1, now),
+            lead("listed", Some("p1"), Some("f1"), 1, now),
+            lead("gone", Some("p1"), Some("f1"), 1, now),
+            lead("other-page", Some("p2"), Some("f1"), 1, now),
+            lead("old", Some("p1"), Some("f1"), 200, now),
+            lead("other-form", Some("p1"), Some("f2"), 1, now),
+            lead("no-form", Some("p1"), None, 1, now),
+            lead("unassigned", None, Some("f1"), 1, now),
         ];
         let listed: HashSet<&str> = ["listed"].into();
-        assert_eq!(deletion_candidates(&stored, "f1", &listed, now), ["gone"]);
+        assert_eq!(
+            deletion_candidates(&stored, "p1", false, "f1", &listed, now),
+            ["gone"]
+        );
+        assert_eq!(
+            deletion_candidates(&stored, "p1", true, "f1", &listed, now),
+            ["gone", "unassigned"]
+        );
     }
 
     #[test]
     fn webhook_leads_are_aged_from_when_they_arrived_not_from_the_event_time() {
         let now = Utc::now();
         // Meta's dashboard sample says the lead was created in 2020; it arrived a minute ago.
-        let mut sample = lead("sample", Some("4444"), 2000, now);
+        let mut sample = lead("sample", Some("p1"), Some("4444"), 2000, now);
         sample.source = LeadSource::Webhook;
         sample.received_at = now - Duration::minutes(1);
-        let mut stale = lead("stale", Some("4444"), 1, now);
+        let mut stale = lead("stale", Some("p1"), Some("4444"), 1, now);
         stale.source = LeadSource::Webhook;
         stale.received_at = now - Duration::days(100);
         let stored = vec![
             sample,
             stale,
-            lead("on-page", Some("f1"), 1, now),
-            lead("no-form", None, 1, now),
+            lead("on-page", Some("p1"), Some("f1"), 1, now),
+            lead("other-page-orphan", Some("p2"), Some("9999"), 1, now),
+            lead("no-form", Some("p1"), None, 1, now),
         ];
         let page_forms: HashSet<&str> = ["f1"].into();
         let listed: HashSet<&str> = HashSet::new();
         assert_eq!(
-            orphan_candidates(&stored, &page_forms, &listed, now),
+            orphan_candidates(&stored, "p1", false, &page_forms, &listed, now),
             ["sample", "no-form"]
         );
     }
