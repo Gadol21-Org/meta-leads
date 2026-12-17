@@ -23,8 +23,8 @@ async fn main() -> anyhow::Result<()> {
             "META_VERIFY_TOKEN is empty: Meta's webhook handshake will fail.",
         ),
         (
-            config.page_access_token.is_empty(),
-            "META_PAGE_ACCESS_TOKEN is empty: leads will only have webhook ids.",
+            !config.pages.iter().any(|p| !p.access_token.is_empty()),
+            "No page access token configured (META_PAGE_ACCESS_TOKEN or META_PAGE_<N>_ACCESS_TOKEN): leads will only have webhook ids.",
         ),
         (
             config.vapid_public_key.is_empty(),
@@ -43,7 +43,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn({
         let state = state.clone();
         async move {
-            state.subscribe_page().await;
+            state.subscribe_pages().await;
         }
     });
     let listener = tokio::net::TcpListener::bind(&addr).await?;

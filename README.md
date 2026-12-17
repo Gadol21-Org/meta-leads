@@ -89,3 +89,4 @@ Without a real lead id the Graph lookup fails, so the lead is shown with only it
 | `META_APP_SECRET` | Checking the signature on every webhook POST. Without it every delivery is rejected. **Required.** |
 | `META_PAGE_ACCESS_TOKEN` | Reading the lead's contents. The webhook only carries ids, so without the token the notification and lead page show just an id. Also used at startup to subscribe the app to the Page (together with `META_PAGE_ID`). **Required for a useful app.** |
 | `META_PAGE_ID` | Optional: ignore webhooks for other pages and enable the import. |
+| `META_PAGE_<N>_ID`, `META_PAGE_<N>_ACCESS_TOKEN`, `META_PAGE_<N>_NAME` | Multi-Page setup (`N = 1, 2, ...`): configure two or more Facebook Pages. Each Page is subscribed automatically at startup, notifies all subscribed devices, and gets its own tab (plus a combined view) with per-device unseen lead counts. `META_PAGE_<N>_NAME` is optional (fetched from Meta when omitted). |

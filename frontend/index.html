@@ -16,13 +16,16 @@
   <header class="bar">
     <a href="/" class="brand" data-link>Meta Leads</a>
     <div class="bar-actions">
-      <a href="/stats" data-link class="chip">סטטיסטיקה</a>
+      <a id="stats-link" href="/stats" data-link class="chip">סטטיסטיקה</a>
       <button id="notify-btn" class="chip" hidden>הפעלת התראות</button>
       <button id="menu-btn" class="icon-btn" aria-label="תפריט" hidden>⋯</button>
     </div>
   </header>
 
+  <nav id="page-tabs" class="page-tabs" role="tablist" aria-label="עמודי פייסבוק" hidden></nav>
+
   <div id="menu" class="menu" hidden>
+    <button data-action="mark-seen" hidden>סימון הכול כנצפה</button>
     <button data-action="unsubscribe">כיבוי התראות במכשיר הזה</button>
   </div>
 

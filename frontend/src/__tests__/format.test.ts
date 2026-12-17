@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { esc, importSummary, platformBadge, platformInfo, linkify, relTime, urlBase64ToUint8Array } from "../format";
-import { leadView, listView } from "../views";
-import { isWorkerMessage, type Lead } from "../types";
+import { leadView, listView, pageTabsView } from "../views";
+import { isWorkerMessage, type Lead, type PageInfo } from "../types";
 
 describe("format", () => {
   it("escapes html", () => {
@@ -70,9 +70,55 @@ describe("views", () => {
   });
 
   it("links list rows to the lead page", () => {
-    const html = listView([lead], { metaConfigured: true, pushEnabled: true, vapidPublicKey: "k" });
+    const html = listView([lead], { metaConfigured: true, pushEnabled: true, vapidPublicKey: "k", pages: [] });
     expect(html).toContain('href="/leads/111"');
-    expect(listView([], { metaConfigured: false, pushEnabled: false, vapidPublicKey: null })).toContain("אסימון העמוד של Meta");
+    expect(listView([], { metaConfigured: false, pushEnabled: false, vapidPublicKey: null, pages: [] })).toContain(
+      "אסימון העמוד של Meta",
+    );
+  });
+
+  it("renders multi-page tabs with unseen counts and hides zero badges", () => {
+    const pages: PageInfo[] = [
+      { id: "p1", name: "Clinic" },
+      { id: "p2", name: "Gym" },
+    ];
+    expect(pageTabsView([pages[0]!], "all", { all: 2, p1: 2 }, "/")).toBe("");
+    const tabs = pageTabsView(pages, "p2", { all: 3, p1: 0, p2: 3 }, "/");
+    expect(tabs).toContain("הכול");
+    expect(tabs).toContain("Clinic");
+    expect(tabs).toContain("Gym");
+    expect(tabs).toContain('<span class="unseen-badge">3</span>');
+    expect(tabs).not.toContain('<span class="unseen-badge">0</span>');
+    expect(tabs).toContain('href="/?page=p2"');
+  });
+
+  it("shows unseen dot, combined-view page pill, and page name on lead detail", () => {
+    const pages: PageInfo[] = [
+      { id: "p1", name: "Clinic" },
+      { id: "p2", name: "Gym" },
+    ];
+    const p2Lead: Lead = { ...lead, page_id: "p2" };
+    const listHtml = listView(
+      [p2Lead],
+      { metaConfigured: true, pushEnabled: true, vapidPublicKey: "k", pages },
+      { activeTab: "all", seen: new Set() },
+    );
+    expect(listHtml).toContain("unseen-dot");
+    expect(listHtml).toContain('class="page-pill"');
+    expect(listHtml).toContain("Gym");
+
+    const seenListHtml = listView(
+      [p2Lead],
+      { metaConfigured: true, pushEnabled: true, vapidPublicKey: "k", pages },
+      { activeTab: "p2", seen: new Set(["111"]) },
+    );
+    expect(seenListHtml).not.toContain("unseen-dot");
+    expect(seenListHtml).not.toContain('class="page-pill"');
+
+    const detailHtml = leadView(p2Lead, pages);
+    expect(detailHtml).toContain("עמוד");
+    expect(detailHtml).toContain("Gym");
+    expect(detailHtml).toContain('href="/?page=p2"');
   });
 });
 

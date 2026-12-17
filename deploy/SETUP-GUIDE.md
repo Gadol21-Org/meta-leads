@@ -107,6 +107,31 @@ Treat the app secret and page token like passwords. An alternative that avoids a
 token is a **system user** (Business settings > Users > System users) with the Page assigned and a
 token generated with the same permissions.
 
+### Adding a second (or more) Facebook Page
+
+You do **not** need a second Meta app or a second webhook URL — the app's `Page` webhook covers
+every Page subscribed to it. For each additional Page:
+
+1. In step 5 above, select **all** Pages in the Graph API Explorer (or assign the new Page to your
+   System User) and read each Page's `id` and never-expiring `access_token` from `/me/accounts`.
+2. In **Business Suite > Settings > Leads Access > CRM integrations**, assign your Meta app to the
+   new Page as well.
+3. Add the additional Page to `LEADS_ENV` using numbered variables (you can keep your existing
+   `META_PAGE_ID` / `META_PAGE_ACCESS_TOKEN` as the first Page and add `META_PAGE_2_*`, or number
+   all of them from `1`):
+   ```
+   META_PAGE_1_ID=<first page id>
+   META_PAGE_1_NAME=<optional tab label>
+   META_PAGE_1_ACCESS_TOKEN=<first page token>
+   META_PAGE_2_ID=<second page id>
+   META_PAGE_2_NAME=<optional tab label>
+   META_PAGE_2_ACCESS_TOKEN=<second page token>
+   ```
+   If `META_PAGE_<N>_NAME` is omitted, the app fetches the Page's name from Meta at startup.
+4. Re-run **Actions > Deploy > Run workflow**. On startup, the app automatically subscribes every
+   configured Page to `leadgen` webhooks, sends push notifications for all Pages, and shows per-Page
+   tabs (plus a combined view) with per-device unseen counts.
+
 ## 6. Testing, then real leads
 
 * Test now, in Development mode: [Lead Ads Testing Tool](https://developers.facebook.com/tools/lead-ads-testing),

@@ -98,11 +98,14 @@ function section(title: string, body: string): string {
   return `<section class="card"><h2>${esc(title)}</h2>${body}</section>`;
 }
 
-export function statsView(s: Stats): string {
+export function statsView(s: Stats, activeTab?: string): string {
+  const backHref = activeTab ? `/?page=${encodeURIComponent(activeTab)}` : "/";
+  const rangeHref = (r: number): string =>
+    activeTab ? `/stats?page=${encodeURIComponent(activeTab)}&days=${r}` : `/stats?days=${r}`;
   const ranges = `<nav class="ranges" aria-label="${t.stats.range}">${RANGES.map(
-    (r) => `<a href="/stats?days=${r}" data-link data-replace class="chip${r === s.days ? " on" : ""}">${t.stats.days(r)}</a>`,
+    (r) => `<a href="${esc(rangeHref(r))}" data-link data-replace class="chip${r === s.days ? " on" : ""}">${t.stats.days(r)}</a>`,
   ).join("")}</nav>`;
-  if (s.total === 0) return `${backLink()}${ranges}<p class="empty">${t.stats.none(s.days)}</p>`;
+  if (s.total === 0) return `${backLink(backHref)}${ranges}<p class="empty">${t.stats.none(s.days)}</p>`;
 
   const change = changeVsPrevious(s.total, s.previousTotal);
   const avg = s.averagePerDay.toLocaleString(LOCALE, { maximumFractionDigits: 1 });
@@ -115,7 +118,7 @@ export function statsView(s: Stats): string {
     ...(s.paid + s.organic > 0 ? [tile(t.stats.paid, String(s.paid)), tile(t.stats.organic, String(s.organic))] : []),
   ].join("");
 
-  return `${backLink()}${ranges}
+  return `${backLink(backHref)}${ranges}
     <div class="tiles">${tiles}</div>
     ${section(t.stats.perDayTitle, `<p class="readout" id="readout">${esc(t.stats.readout(s.total, s.days))}</p>${dayChart(s.perDay)}`)}
     ${section(t.stats.byPlatform, ranking(s.byPlatform, true))}
